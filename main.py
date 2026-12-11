@@ -13,9 +13,12 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 from pwdlib import PasswordHash
 
+from comparison_api import comparison_router
+from comparison_store import initialize_comparisons
+
 
 BACKEND_DIR = Path(__file__).resolve().parent
-DEFAULT_DATABASE_PATH = BACKEND_DIR / "users.db"
+DEFAULT_DATABASE_PATH = Path(os.getenv("MERCHANTSHIELD_DATABASE", BACKEND_DIR / "users.db"))
 TOKEN_LIFETIME = timedelta(minutes=60)
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 password_hasher = PasswordHash.recommended()
@@ -99,10 +102,11 @@ def create_app(
                 )
                 """
             )
+            initialize_comparisons(connection)
         app.state.signing_key = signing_key
         yield
 
-    app = FastAPI(title="MerchantShield Auth API", lifespan=lifespan)
+    app = FastAPI(title="MerchantShield API", lifespan=lifespan)
 
     def create_access_token(user_id: str) -> str:
         now = datetime.now(timezone.utc)
@@ -234,6 +238,9 @@ def create_app(
     ) -> UserResponse:
         return user
 
+    app.include_router(
+        comparison_router(lambda: database_connection(db_path), authenticated_user)
+    )
     return app
 
 
