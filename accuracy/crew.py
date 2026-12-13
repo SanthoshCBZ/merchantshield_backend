@@ -184,12 +184,14 @@ def get_board(database_path: Path) -> dict:
         return {
             "scraper": scraper,
             "loop": [
-                {"id": "scrape", "label": "Scraper + AI", "detail": "Capture website details and write the first report"},
-                {"id": "ops", "label": "OPS review", "detail": "Share the report and wait for the analyst decision"},
-                {"id": "midnight", "label": "Midnight compare", "detail": "Compare first report with the OPS final at 00:00 IST"},
-                {"id": "insights", "label": "Insights", "detail": "Turn OPS corrections into scraper and feature proposals"},
-                {"id": "approval", "label": "Human approval", "detail": "A person must approve scraper changes and new feature development"},
-                {"id": "deploy", "label": "Improve and deploy", "detail": "Approved rules and developed features become the next scraper version"},
+                {"id": "scrape", "label": "Scrape website", "detail": "The scraper reads the merchant website and writes the first report"},
+                {"id": "review", "label": "Person reviews", "detail": "A reviewer checks the report, corrects fields and saves the final"},
+                {"id": "share", "label": "Share with client", "detail": "The reviewed report is shared with the client"},
+                {"id": "compare", "label": "Compare fields", "detail": "On demand, compare scraped values with the final and mark changed or unchanged fields"},
+                {"id": "ai", "label": "AI analysis", "detail": "AI writes the analysis and suggests the scraper or code change"},
+                {"id": "approval", "label": "User approval", "detail": "AI suggestions wait for a person before any code change"},
+                {"id": "github", "label": "Code and GitHub", "detail": "Approved changes are written automatically and pushed to GitHub"},
+                {"id": "deploy", "label": "Production deploy", "detail": "GitHub changes still need approval before production deploy"},
             ],
             "counts": {
                 "runs": len(runs),
