@@ -1,24 +1,33 @@
 import os
 import re
-import sqlite3
 import uuid
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from typing import Iterator
+from typing import Any
 
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 from pwdlib import PasswordHash
+from pymongo import ASCENDING, MongoClient
+from pymongo.collection import Collection
+from pymongo.errors import DuplicateKeyError
 
 from comparison_api import comparison_router
-from comparison_store import initialize_comparisons
+from comparison_jobs import compare_batch
+from merchantai_source import (
+    PROCESSED_COLLECTION,
+    RAW_COLLECTION,
+    REPORT_COLLECTION,
+    RESULT_COLLECTION,
+)
 
 
-BACKEND_DIR = Path(__file__).resolve().parent
-DEFAULT_DATABASE_PATH = Path(os.getenv("MERCHANTSHIELD_DATABASE", BACKEND_DIR / "users.db"))
+AUTH_DATABASE_NAME = "user"
+SIGNUP_COLLECTION_NAME = "signup"
+LOGIN_COLLECTION_NAME = "login"
+SOURCE_DATABASE_DEFAULT = "chargebackzero"
 TOKEN_LIFETIME = timedelta(minutes=60)
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 password_hasher = PasswordHash.recommended()
@@ -65,48 +74,68 @@ class AuthResponse(BaseModel):
     user: UserResponse
 
 
-@contextmanager
-def database_connection(database_path: Path) -> Iterator[sqlite3.Connection]:
-    connection = sqlite3.connect(database_path)
-    connection.row_factory = sqlite3.Row
-    try:
-        yield connection
-        connection.commit()
-    finally:
-        connection.close()
-
-
-def create_app(
-    database_path: str | Path = DEFAULT_DATABASE_PATH,
-    secret_key: str | None = None,
-) -> FastAPI:
-    db_path = Path(database_path)
-
+def create_app(secret_key: str | None = None) -> FastAPI:
     @asynccontextmanager
-    async def lifespan(_: FastAPI):
+    async def lifespan(app: FastAPI):
         signing_key = secret_key or os.getenv("JWT_SECRET_KEY")
         if not signing_key:
-            raise RuntimeError(
-                "JWT_SECRET_KEY must be set before starting the API."
-            )
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        with database_connection(db_path) as connection:
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS users (
-                    id TEXT PRIMARY KEY,
-                    email TEXT NOT NULL UNIQUE,
-                    full_name TEXT,
-                    password_hash TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
-            initialize_comparisons(connection)
-        app.state.signing_key = signing_key
-        yield
+            raise RuntimeError("JWT_SECRET_KEY must be set before starting the API.")
 
-    app = FastAPI(title="MerchantShield API", lifespan=lifespan)
+        mongo_uri = os.getenv(
+            "MERCHANTAI_MONGO_URI", "mongodb://localhost:27017"
+        )
+        source_database_name = os.getenv(
+            "MERCHANTAI_SOURCE_DATABASE", SOURCE_DATABASE_DEFAULT
+        )
+        mongo_client = MongoClient(mongo_uri, serverSelectionTimeoutMS=5000)
+        try:
+            auth_database = mongo_client[AUTH_DATABASE_NAME]
+            signup_collection: Collection[dict[str, Any]] = auth_database[
+                SIGNUP_COLLECTION_NAME
+            ]
+            login_collection: Collection[dict[str, Any]] = auth_database[
+                LOGIN_COLLECTION_NAME
+            ]
+            signup_collection.create_index("email", unique=True)
+            login_collection.create_index(
+                [("user_id", ASCENDING), ("logged_in_at", -1)]
+            )
+            source_database = mongo_client[source_database_name]
+            raw_collection = source_database[RAW_COLLECTION]
+            report_collection = source_database[REPORT_COLLECTION]
+            output_database = auth_database
+            processed_collection = output_database[PROCESSED_COLLECTION]
+            result_collection = output_database[RESULT_COLLECTION]
+            raw_collection.create_index([
+                ("caseId", ASCENDING),
+                ("riskId", ASCENDING),
+                ("tag", ASCENDING),
+            ])
+            report_collection.create_index([
+                ("reportStatus", ASCENDING),
+                ("_id", ASCENDING),
+            ])
+            result_collection.create_index([
+                ("owner_id", ASCENDING),
+                ("batch_id", ASCENDING),
+                ("_id", ASCENDING),
+            ])
+            processed_collection.create_index([
+                ("owner_id", ASCENDING),
+                ("source_report_id", ASCENDING),
+            ], unique=True)
+            app.state.signing_key = signing_key
+            app.state.signup_collection = signup_collection
+            app.state.login_collection = login_collection
+            app.state.comparison_collection = result_collection
+            app.state.raw_collection = raw_collection
+            app.state.report_collection = report_collection
+            app.state.processed_collection = processed_collection
+            yield
+        finally:
+            mongo_client.close()
+
+    app = FastAPI(title="MerchantShield Auth API", lifespan=lifespan)
 
     def create_access_token(user_id: str) -> str:
         now = datetime.now(timezone.utc)
@@ -116,12 +145,12 @@ def create_app(
             algorithm="HS256",
         )
 
-    def public_user(row: sqlite3.Row) -> UserResponse:
+    def public_user(document: dict[str, Any]) -> UserResponse:
         return UserResponse(
-            id=row["id"],
-            email=row["email"],
-            full_name=row["full_name"],
-            created_at=row["created_at"],
+            id=document["_id"],
+            email=document["email"],
+            full_name=document.get("full_name"),
+            created_at=document["created_at"],
         )
 
     def authenticated_user(
@@ -149,22 +178,17 @@ def create_app(
                 headers={"WWW-Authenticate": "Bearer"},
             ) from None
 
-        with database_connection(db_path) as connection:
-            row = connection.execute(
-                "SELECT id, email, full_name, created_at FROM users WHERE id = ?",
-                (user_id,),
-            ).fetchone()
-        if row is None:
+        user = app.state.signup_collection.find_one(
+            {"_id": user_id},
+            {"_id": 1, "email": 1, "full_name": 1, "created_at": 1},
+        )
+        if user is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or expired access token",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        return public_user(row)
-
-    @app.get("/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok"}
+        return public_user(user)
 
     @app.post(
         "/auth/register",
@@ -174,29 +198,22 @@ def create_app(
     def register(request: RegisterRequest) -> AuthResponse:
         user_id = str(uuid.uuid4())
         created_at = datetime.now(timezone.utc).isoformat()
-        password_hash = password_hasher.hash(request.password)
+        user = {
+            "_id": user_id,
+            "email": request.email,
+            "full_name": request.full_name.strip() or None
+            if request.full_name
+            else None,
+            "password_hash": password_hasher.hash(request.password),
+            "created_at": created_at,
+        }
         try:
-            with database_connection(db_path) as connection:
-                connection.execute(
-                    """
-                    INSERT INTO users (id, email, full_name, password_hash, created_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (
-                        user_id,
-                        request.email,
-                        request.full_name.strip() or None
-                        if request.full_name
-                        else None,
-                        password_hash,
-                        created_at,
-                    ),
-                )
-                row = connection.execute(
-                    "SELECT id, email, full_name, created_at FROM users WHERE id = ?",
-                    (user_id,),
-                ).fetchone()
-        except sqlite3.IntegrityError:
+            app.state.signup_collection.insert_one(user)
+        except DuplicateKeyError:
+            if app.state.signup_collection.find_one(
+                {"email": request.email}, {"_id": 1}
+            ) is None:
+                raise
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="An account with this email already exists",
@@ -204,22 +221,14 @@ def create_app(
 
         return AuthResponse(
             access_token=create_access_token(user_id),
-            user=public_user(row),
+            user=public_user(user),
         )
 
     @app.post("/auth/login", response_model=AuthResponse)
     def login(request: LoginRequest) -> AuthResponse:
-        with database_connection(db_path) as connection:
-            row = connection.execute(
-                """
-                SELECT id, email, full_name, password_hash, created_at
-                FROM users WHERE email = ?
-                """,
-                (request.email,),
-            ).fetchone()
-
-        if row is None or not password_hasher.verify(
-            request.password, row["password_hash"]
+        user = app.state.signup_collection.find_one({"email": request.email})
+        if user is None or not password_hasher.verify(
+            request.password, user["password_hash"]
         ):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -227,19 +236,28 @@ def create_app(
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
+        app.state.login_collection.insert_one({
+            "user_id": user["_id"],
+            "logged_in_at": datetime.now(timezone.utc),
+        })
         return AuthResponse(
-            access_token=create_access_token(row["id"]),
-            user=public_user(row),
+            access_token=create_access_token(user["_id"]),
+            user=public_user(user),
         )
 
-    @app.get("/auth/me", response_model=UserResponse)
-    def get_current_user(
-        user: UserResponse = Depends(authenticated_user),
-    ) -> UserResponse:
-        return user
-
     app.include_router(
-        comparison_router(lambda: database_connection(db_path), authenticated_user)
+        comparison_router(
+            lambda: app.state.comparison_collection,
+            lambda owner_id, batch_size: compare_batch(
+                app.state.raw_collection,
+                app.state.report_collection,
+                app.state.comparison_collection,
+                app.state.processed_collection,
+                owner_id,
+                batch_size,
+            ),
+            authenticated_user,
+        )
     )
     return app
 

@@ -1,35 +1,48 @@
-# MerchantShield Auth API
+# MerchantShield Authentication and Comparison API
 
-A small FastAPI login/register backend with SQLite storage and bearer-token
-authentication.
+FastAPI signup/login backed by MongoDB, with a scheduled job that compares raw
+snapshots against completed analysis reports.
 
-## Run locally (Windows PowerShell)
+## Configuration
 
-From the project root:
+Set these values in `.env`:
 
-```powershell
-py -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-$env:JWT_SECRET_KEY = (.\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))")
-.\.venv\Scripts\python.exe -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
+```env
+JWT_SECRET_KEY=<private signing secret>
+MERCHANTAI_MONGO_URI=mongodb://localhost:27017/
+MERCHANTAI_SOURCE_DATABASE=chargebackzero
+MERCHANTAI_OWNER_EMAIL=<email registered in user.signup>
+MERCHANTAI_COMPARE_BATCH_SIZE=100
 ```
 
-The API is available at `http://127.0.0.1:8000`. Interactive API docs are at
-`http://127.0.0.1:8000/docs`. The SQLite database is created as `users.db` in
-this folder the first time the app starts. Set a stable, private
-`JWT_SECRET_KEY` in the environment for deployments; changing it invalidates
-existing tokens.
+The API stores accounts in `user.signup` and successful login events in
+`user.login`. It stores comparison rows in the separate
+`user.comparison_results` collection. The comparison job reads source records
+from `raw_analysis_result` and completed reports from `analysis_result` in
+`MERCHANTAI_SOURCE_DATABASE`, then stores one result for every comparable field,
+including unchanged fields (`difference: "No"`). Its resumable progress is
+stored in `user.comparison_processed_reports`. The API creates these output
+collections and indexes at startup; result documents are added when a batch is
+triggered.
 
-## Test with Postman
+## Run the API (Windows PowerShell)
 
-All request bodies below use **Body → raw → JSON** and the
-`Content-Type: application/json` header.
+From the project root, with MongoDB running:
 
-### Register
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn main:app --reload --env-file .env --host 127.0.0.1 --port 8000
+```
 
-- Method: `POST`
-- URL: `http://127.0.0.1:8000/auth/register`
-- Body:
+Use port `8001` if `8000` is already occupied. The API docs are at
+`http://127.0.0.1:8000/docs`.
+
+## Authentication routes
+
+All request bodies use **Body → raw → JSON**.
+
+### Signup
+
+`POST /auth/register`
 
 ```json
 {
@@ -39,15 +52,11 @@ All request bodies below use **Body → raw → JSON** and the
 }
 ```
 
-Success returns `201 Created`, a user object, and an `access_token`.
-The password is never included in the response. A repeated email returns
-`409 Conflict`; a password shorter than eight characters returns `422`.
+Returns `201 Created` with an access token. Passwords are stored as hashes.
 
 ### Login
 
-- Method: `POST`
-- URL: `http://127.0.0.1:8000/auth/login`
-- Body:
+`POST /auth/login`
 
 ```json
 {
@@ -56,129 +65,82 @@ The password is never included in the response. A repeated email returns
 }
 ```
 
-Success returns `200 OK` with a fresh access token. Incorrect credentials
-return `401 Unauthorized`.
+Returns `200 OK` with a fresh access token. Invalid credentials return `401`.
 
-### Get the logged-in user
+## Compare API
 
-- Method: `GET`
-- URL: `http://127.0.0.1:8000/auth/me`
-- In **Authorization**, choose **Bearer Token** and paste the
-  `access_token` from the register or login response.
+`GET /scraping/comparisons` is the single comparison endpoint and requires the
+Bearer token from signup or login. A request without `batch_id` processes the
+next batch of reports, then returns stored field results. Each item includes
+`scraped_value` from `raw_analysis_result`, `edited_value` from
+`analysis_result`, and `difference: "Yes"` or `"No"`. Workflow metadata is
+excluded. Identical values return `"No"`; changed values or fields present on
+only one side return `"Yes"`.
 
-The token expires after 60 minutes. Missing, invalid, or expired tokens return
-`401 Unauthorized`.
+The default batch size is 100 reports per API trigger. Set `batch_size` from
+1 to 500 to change it. The API returns up to 100 field-result rows per page by
+default; `limit` can be set from 1 to 200. For example:
 
-## Run tests
+```text
+GET http://127.0.0.1:8000/scraping/comparisons
+```
+
+Set Authorization to Bearer Token in Postman. The request returns one page of
+up to 100 results by default. While paging, pass the
+returned `batch_id` and `next_after_id` as `batch_id` and `after_id`. Page
+requests with those values only read stored results and do not start another
+batch. After finishing the pages, make a new request without `batch_id` to
+compare the next batch.
+
+Optional filters include `case_id`, `tag_id`, `tag_name`, `risk_id`, `website`,
+`field_name`, and `category`.
+
+Example result item:
+
+```json
+{
+  "field_name": "businessName",
+  "scraped_value": "Old Name",
+  "edited_value": "New Name",
+  "difference": "Yes",
+  "is_different": true
+}
+```
+
+For equal values, `difference` is `"No"` and `is_different` is `false`.
+To return only one kind, use
+`GET /scraping/comparisons?difference=Yes` or `?difference=No`.
+
+The first-page GET processes one batch before returning results. The scheduled
+job can also process the next batch independently.
+
+## Run one comparison batch
+
+The job processes up to 100 completed reports by default, then exits. It skips
+reports already processed unless their `updatedAt` value changes. Each scheduled
+run therefore advances up to 100 reports. Run one batch manually from the repository root:
 
 ```powershell
-py -m pytest
+.\.venv\Scripts\dotenv.exe run -- .\.venv\Scripts\python.exe -m comparison_jobs --batch-size 100
 ```
 
-## Scraping comparison API
+Set `MERCHANTAI_OWNER_EMAIL` to the same account used in Postman before running
+the job.
 
-All routes below require the existing bearer token. Comparison results, analytics,
-and AI reports from MongoDB are visible to the configured internal account. The PUT
-routes also support optional API uploads scoped to the authenticated account.
+## Schedule recurring batches on Windows
 
-| Method and path | Purpose |
-| --- | --- |
-| PUT `/scraping/records` | Import a complete scraped snapshot |
-| PUT `/scraping/edits` | Import an individual manual edit |
-| GET `/scraping/comparisons` | Browse comparisons, with optional `category`, `record_id`, `comparison_status`, and `analysis_status` filters |
-| GET `/scraping/analytics` | Get daily counts by category and comparison status, with optional inclusive UTC `from_date` and `to_date` filters |
-| GET `/scraping/reports` | Browse category metrics and AI insights, with optional `category`, `limit`, and `offset` |
+In Windows Task Scheduler, create a task with the repository as **Start in**:
 
-Example scraped snapshot:
+- Trigger: repeat every minute (or your preferred interval).
+- Program: `D:\Hackathon\merchantshield_backend\.venv\Scripts\dotenv.exe`
+- Arguments: `run -- D:\Hackathon\merchantshield_backend\.venv\Scripts\python.exe -m comparison_jobs --batch-size 100`
+- If the task is already running: do not start a new instance.
 
-```json
-{"record_id":"listing-123:snapshot-1","fields":{"name":"Example Store","address":null}}
-```
+Each run compares the next batch; repeat until the job reports
+`"processed_reports": 0`.
 
-Example operations edit:
-
-```json
-{"edit_id":"edit-456","record_id":"listing-123:snapshot-1","field_name":"name","category":"merchant_details","edited_value":"Example Store Ltd"}
-```
-
-Use a stable record ID for each scraped snapshot and a stable edit ID for each
-manual edit event. Replaying identical input is safe. Reusing an ID with
-different content returns HTTP 409. An edit waits until its snapshot arrives.
-The comparison status is `changed`, `unchanged`, or `missing_scraped_field`.
-A missing field and a field containing JSON null have distinct statuses.
-Analytics count compared manual edits and group by comparison date. To page
-through comparisons, pass the returned `next_after_id` as `after_id`.
-
-## Scheduled jobs
-
-The default comparison source is MongoDB database `merchantai`. The job reads
-`bulk_web_risk_raw_collection` and `bulk_web_risk_analysis_report`, matching
-completed reports by `tag_id`, `caseId`, and `riskId`. The source `tag` supplies
-the tag name and, when a source `tagId` is absent, supplies the input for a
-stable derived ID. Results also retain the website. When multiple raw snapshots
-match, it uses the earliest available `createdAt` and breaks ties by `_id`.
-It stores both values for differing fields, including fields present on only one
-side, and excludes record identifiers, timestamps, and workflow metadata.
-`scraped_present` and `edited_present` distinguish an absent field from a null
-value. It compares raw and final values, so differences
-may include automated changes. Repeated runs skip previously observed value pairs.
-
-Set `MERCHANTAI_MONGO_URI` if MongoDB uses an address other than
-`mongodb://localhost:27017`. Set `MERCHANTAI_OWNER_EMAIL` to the email of a
-registered internal API account authorized to view the imported comparisons for
-all clients in these collections. The cron reads MongoDB and writes results to
-the API's SQLite database and publishes them to
-`merchantai.bulk_web_risk_comparison_results`. The MongoDB collection has a
-validator and indexes for owner/case, owner/category/date, and
-owner/tag/case/risk lookups. The comparisons API supports `tag_id`, `tag_name`,
-`case_id`, `risk_id`, and `website` filters. The next
-comparison run also publishes previously saved MongoDB differences and any
-pending analysis status updates. MongoDB writes are retried on subsequent runs.
-The API and both crons should use Python 3.12 or later.
-Use `compare --source uploaded` to compare data submitted through the PUT endpoints.
-
-Run once from the repository on Windows:
+## Tests
 
 ```powershell
-.\.venv\Scripts\python.exe -m comparison_jobs compare
-.\.venv\Scripts\python.exe -m comparison_jobs analyze
+.\.venv\Scripts\python.exe -m pytest
 ```
-
-Both jobs and the API use `users.db` by default. Set
-`MERCHANTSHIELD_DATABASE` to the same absolute SQLite path in each process to
-use another file. The MongoDB comparison scans completed reports in batches.
-Each analysis invocation processes up to 2,000 pending differences. Schedule
-the two commands in Windows Task Scheduler with the repository as the working
-directory, or use the following Linux crontab with your deployment paths:
-
-```cron
-*/5 * * * * cd /srv/merchantshield && .venv/bin/python -m comparison_jobs compare
-2-59/10 * * * * cd /srv/merchantshield && .venv/bin/python -m comparison_jobs analyze
-```
-
-These schedules compare every five minutes and analyze every ten minutes
-starting at minute 02 of each hour. Supply configuration in the scheduler's
-process environment.
-
-Set `COMPARISON_AI_URL` to your team's HTTP analysis agent. The job sends
-`POST` requests with JSON containing `category` and `metrics`. Metrics contain
-`total`, `by_status`, and `by_field`, with per-field counts by comparison status.
-The payload contains field labels and counts. An optional `COMPARISON_AI_TOKEN`
-sets the Bearer Authorization header. The agent returns HTTP 2xx and JSON:
-
-```json
-{"summary":"Two name corrections were observed.","issues":["Names frequently omit the legal suffix."],"recommendations":["Check the legal-name selector."]}
-```
-
-Completed reports and their comparison statuses are stored in one transaction.
-A failed agent call leaves the comparisons eligible for retry. A crashed job's
-claim expires after five minutes.
-
-To enable email delivery on the analysis schedule, set `COMPARISON_REPORT_TO`
-to the authorized report recipient and configure `COMPARISON_REPORT_FROM` and
-`COMPARISON_SMTP_HOST`. SMTP uses TLS on port 465 by default, configurable with
-`COMPARISON_SMTP_PORT`. Set `COMPARISON_SMTP_USER` and
-`COMPARISON_SMTP_PASSWORD` if the server requires authentication. The recipient
-is deployment-wide and receives reports for every account on that deployment.
-Delivery is retried until recorded as sent. A crash after SMTP acceptance can
-result in a duplicate email with the same report ID.

@@ -1,215 +1,217 @@
+"""Run one resumable batch of MongoDB report comparisons."""
+
 import argparse
 import json
 import os
-import smtplib
-import ssl
-import time
-import uuid
-from collections import Counter, defaultdict
-from email.message import EmailMessage
-from pathlib import Path
+from datetime import datetime, timezone
+from typing import Any
+from uuid import uuid4
 
-import httpx
-from pydantic import BaseModel, Field
+from pymongo import ASCENDING, MongoClient, ReplaceOne
+from pymongo.collection import Collection
 
-from comparison_store import compare_pending, encode, initialize_comparisons, utc_now
-from main import DEFAULT_DATABASE_PATH, database_connection
-from merchantai_results import ensure_result_collection, sync_results
-from merchantai_source import persist_differences
-
-
-LEASE_SECONDS = 300
+from merchantai_source import (
+    PROCESSED_COLLECTION,
+    RAW_COLLECTION,
+    REPORT_COLLECTION,
+    RESULT_COLLECTION,
+    build_comparison_documents,
+    comparison_key,
+    matching_raw_snapshots,
+)
 
 
-class Insights(BaseModel):
-    summary: str = Field(min_length=1, max_length=4000)
-    issues: list[str] = Field(max_length=30)
-    recommendations: list[str] = Field(max_length=30)
+DEFAULT_SOURCE_DATABASE = "chargebackzero"
+DEFAULT_BATCH_SIZE = 100
 
 
-def request_analysis(category, metrics):
-    url = os.environ["COMPARISON_AI_URL"]
-    token = os.getenv("COMPARISON_AI_TOKEN")
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    response = httpx.post(
-        url, headers=headers, json={"category": category, "metrics": metrics}, timeout=30,
-    )
-    response.raise_for_status()
-    return Insights.model_validate(response.json()).model_dump()
-
-
-def analyze_batch(connect, analyze):
-    now = time.time()
-    claim = str(uuid.uuid4())
-    available = "(analysis_status = 'pending' OR (analysis_status = 'processing' AND claim_until <= ?))"
-    with connect() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        first = connection.execute(f"""
-            SELECT user_id, category FROM comparison_results
-            WHERE {available} ORDER BY id LIMIT 1
-        """, (now,)).fetchone()
-        if first is None:
-            return 0
-        rows = connection.execute(f"""
-            SELECT id, field_name, comparison_status FROM comparison_results
-            WHERE user_id = ? AND category = ? AND {available}
-            ORDER BY id LIMIT 200
-        """, (first["user_id"], first["category"], now)).fetchall()
-        connection.executemany("""
-            UPDATE comparison_results SET analysis_status = 'processing',
-                claim_token = ?, claim_until = ? WHERE id = ?
-        """, [(claim, now + LEASE_SECONDS, row["id"]) for row in rows])
-
-    by_field = defaultdict(Counter)
-    for row in rows:
-        by_field[row["field_name"]][row["comparison_status"]] += 1
-    metrics = {
-        "total": len(rows),
-        "by_status": dict(Counter(row["comparison_status"] for row in rows)),
-        "by_field": {field: dict(counts) for field, counts in by_field.items()},
+def select_pending_reports(
+    report_collection: Collection[dict[str, Any]],
+    processed_collection: Collection[dict[str, Any]],
+    owner_id: str,
+    batch_size: int,
+) -> list[dict[str, Any]]:
+    processed = {
+        row["source_report_id"]: row.get("source_updated_at")
+        for row in processed_collection.find(
+            {"owner_id": owner_id},
+            {"source_report_id": 1, "source_updated_at": 1},
+        )
     }
-    try:
-        insights = analyze(first["category"], metrics)
-        with connect() as connection:
-            updated = connection.execute("""
-                UPDATE comparison_results SET analysis_status = 'completed',
-                    report_id = ?, claim_token = NULL, claim_until = NULL
-                WHERE claim_token = ?
-            """, (claim, claim))
-            if updated.rowcount != len(rows):
-                connection.rollback()
-                return 0
-            connection.execute("""
-                INSERT INTO comparison_reports (id, user_id, category, metrics, insights, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-            """, (claim, first["user_id"], first["category"], encode(metrics), encode(insights), utc_now()))
-    except Exception:
-        with connect() as connection:
-            connection.execute("""
-                UPDATE comparison_results SET analysis_status = 'pending',
-                    claim_token = NULL, claim_until = NULL WHERE claim_token = ?
-            """, (claim,))
-        raise
-    return len(rows)
+    candidates = []
+    for report in report_collection.find(
+        {"reportStatus": "COMPLETED"},
+        {"_id": 1, "updatedAt": 1},
+    ).sort("_id", ASCENDING):
+        report_id = str(report["_id"])
+        if (
+            report_id not in processed
+            or processed[report_id] != report.get("updatedAt")
+        ):
+            candidates.append(report)
+            if len(candidates) == batch_size:
+                break
+
+    if not candidates:
+        return []
+
+    report_ids = [report["_id"] for report in candidates]
+    reports_by_id = {
+        str(report["_id"]): report
+        for report in report_collection.find({"_id": {"$in": report_ids}})
+    }
+    return [reports_by_id[str(report["_id"])] for report in candidates]
 
 
-def send_report(report):
-    metrics = json.loads(report["metrics"])
-    insights = json.loads(report["insights"])
-    message = EmailMessage()
-    message["From"] = os.environ["COMPARISON_REPORT_FROM"]
-    message["To"] = os.environ["COMPARISON_REPORT_TO"]
-    message["Subject"] = "MerchantShield scraping comparison report"
-    issues = "\n".join(f"- {issue}" for issue in insights["issues"])
-    recommendations = "\n".join(f"- {item}" for item in insights["recommendations"])
-    message.set_content(
-        f"Report {report['id']}\nCategory: {report['category']}\n\n"
-        f"{insights['summary']}\n\nMetrics\n{json.dumps(metrics, indent=2)}\n\n"
-        f"Issues\n{issues}\n\nRecommendations\n{recommendations}"
+def compare_batch(
+    raw_collection: Collection[dict[str, Any]],
+    report_collection: Collection[dict[str, Any]],
+    result_collection: Collection[dict[str, Any]],
+    processed_collection: Collection[dict[str, Any]],
+    owner_id: str,
+    batch_size: int,
+) -> dict[str, int]:
+    batch_id = uuid4().hex
+    reports = select_pending_reports(
+        report_collection, processed_collection, owner_id, batch_size
     )
-    with smtplib.SMTP_SSL(
-        os.environ["COMPARISON_SMTP_HOST"], int(os.getenv("COMPARISON_SMTP_PORT", "465")),
-        context=ssl.create_default_context(), timeout=30,
-    ) as smtp:
-        username = os.getenv("COMPARISON_SMTP_USER")
-        if username:
-            smtp.login(username, os.environ["COMPARISON_SMTP_PASSWORD"])
-        refused = smtp.send_message(message)
-        if refused:
-            raise smtplib.SMTPRecipientsRefused(refused)
+    totals = {
+        "batch_id": batch_id,
+        "processed_reports": 0,
+        "matched_reports": 0,
+        "missing_snapshots": 0,
+        "compared_fields": 0,
+        "different_fields": 0,
+    }
+    if not reports:
+        return totals
+
+    baselines = matching_raw_snapshots(raw_collection, reports)
+    compared_at = datetime.now(timezone.utc)
+    result_operations = []
+    state_operations = []
+
+    for report in reports:
+        report_id = str(report["_id"])
+        key = comparison_key(report)
+        original = baselines.get(key)
+        result_collection.delete_many({
+            "owner_id": owner_id,
+            "source_report_id": report_id,
+        })
+
+        if original is None:
+            totals["missing_snapshots"] += 1
+            differences = []
+        else:
+            totals["matched_reports"] += 1
+            differences = build_comparison_documents(
+                report, original, owner_id, compared_at, batch_id
+            )
+        totals["processed_reports"] += 1
+        totals["compared_fields"] += len(differences)
+        totals["different_fields"] += sum(
+            item["is_different"] for item in differences
+        )
+        result_operations.extend(
+            ReplaceOne({"_id": item["_id"]}, item, upsert=True)
+            for item in differences
+        )
+
+        state_id = f"{owner_id}:{report_id}"
+        state_operations.append(ReplaceOne(
+            {"_id": state_id},
+            {
+                "_id": state_id,
+                "owner_id": owner_id,
+                "batch_id": batch_id,
+                "source_report_id": report_id,
+                "source_updated_at": report.get("updatedAt"),
+                "processed_at": compared_at,
+                "compared_fields": len(differences),
+                "different_fields": sum(
+                    item["is_different"] for item in differences
+                ),
+                "matched_snapshot": original is not None,
+            },
+            upsert=True,
+        ))
+
+    if result_operations:
+        result_collection.bulk_write(result_operations, ordered=False)
+    processed_collection.bulk_write(state_operations, ordered=False)
+    return totals
 
 
-def deliver_report(connect, send):
-    now = time.time()
-    claim = str(uuid.uuid4())
-    with connect() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        report = connection.execute("""
-            SELECT * FROM comparison_reports
-            WHERE email_sent_at IS NULL AND (email_claim_until IS NULL OR email_claim_until <= ?)
-            ORDER BY created_at, id LIMIT 1
-        """, (now,)).fetchone()
-        if report is None:
-            return False
-        connection.execute("""
-            UPDATE comparison_reports SET email_claim = ?, email_claim_until = ? WHERE id = ?
-        """, (claim, now + LEASE_SECONDS, report["id"]))
-    try:
-        send(report)
-    except Exception:
-        with connect() as connection:
-            connection.execute("""
-                UPDATE comparison_reports SET email_claim = NULL, email_claim_until = NULL
-                WHERE email_claim = ?
-            """, (claim,))
-        raise
-    with connect() as connection:
-        connection.execute("""
-            UPDATE comparison_reports SET email_sent_at = ?, email_claim = NULL, email_claim_until = NULL
-            WHERE email_claim = ?
-        """, (utc_now(), claim))
-    return True
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Run a MerchantShield scheduled job once.")
-    parser.add_argument("job", choices=["compare", "analyze"])
-    parser.add_argument("--database", type=Path, default=DEFAULT_DATABASE_PATH)
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Compare one batch of completed MongoDB reports."
+    )
     parser.add_argument(
-        "--source", choices=["merchantai", "uploaded"], default="merchantai",
-        help="Input source for the compare job.",
+        "--batch-size",
+        type=int,
+        default=int(os.getenv("MERCHANTAI_COMPARE_BATCH_SIZE", DEFAULT_BATCH_SIZE)),
     )
     args = parser.parse_args()
+    if args.batch_size < 1:
+        parser.error("--batch-size must be at least 1")
 
-    def connect():
-        return database_connection(args.database)
+    owner_email = os.getenv("MERCHANTAI_OWNER_EMAIL", "").strip().lower()
+    if not owner_email:
+        parser.error("Set MERCHANTAI_OWNER_EMAIL to a registered API account.")
 
-    with connect() as connection:
-        initialize_comparisons(connection)
-    if args.job == "compare":
-        if args.source == "uploaded":
-            with connect() as connection:
-                print(f"Compared {compare_pending(connection)} edits")
-            return
-
-        owner_email = os.getenv("MERCHANTAI_OWNER_EMAIL", "").strip().lower()
-        if not owner_email:
-            parser.error("Set MERCHANTAI_OWNER_EMAIL to the internal account that owns the comparison results.")
-        with connect() as connection:
-            users_exist = connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users'"
-            ).fetchone()
-            owner = connection.execute(
-                "SELECT id FROM users WHERE email = ?", (owner_email,)
-            ).fetchone() if users_exist else None
+    uri = os.getenv("MERCHANTAI_MONGO_URI", "mongodb://localhost:27017")
+    source_database_name = os.getenv(
+        "MERCHANTAI_SOURCE_DATABASE", DEFAULT_SOURCE_DATABASE
+    )
+    with MongoClient(uri, serverSelectionTimeoutMS=5000) as mongo:
+        owner = mongo["user"]["signup"].find_one(
+            {"email": owner_email}, {"_id": 1}
+        )
         if owner is None:
-            parser.error("MERCHANTAI_OWNER_EMAIL must match an existing account in the API database.")
+            parser.error("MERCHANTAI_OWNER_EMAIL must match a user.signup account.")
 
-        from pymongo import MongoClient
+        source_database = mongo[source_database_name]
+        required = {RAW_COLLECTION, REPORT_COLLECTION}
+        missing = required - set(source_database.list_collection_names())
+        if missing:
+            parser.error(
+                f"MongoDB database {source_database_name!r} is missing: "
+                f"{', '.join(sorted(missing))}"
+            )
 
-        uri = os.getenv("MERCHANTAI_MONGO_URI", "mongodb://localhost:27017")
-        with MongoClient(uri, serverSelectionTimeoutMS=5000) as mongo:
-            database = mongo["merchantai"]
-            collection = ensure_result_collection(database)
-            synced = sync_results(connect, collection, owner["id"])
-            totals = persist_differences(connect, database, owner["id"])
-            totals["synced_results"] = synced + sync_results(connect, collection, owner["id"])
-        print(json.dumps(totals))
-        return
+        raw_collection = source_database[RAW_COLLECTION]
+        report_collection = source_database[REPORT_COLLECTION]
+        output_database = mongo["user"]
+        result_collection = output_database[RESULT_COLLECTION]
+        processed_collection = output_database[PROCESSED_COLLECTION]
+        raw_collection.create_index([
+            ("caseId", ASCENDING),
+            ("riskId", ASCENDING),
+            ("tag", ASCENDING),
+        ])
+        report_collection.create_index([
+            ("reportStatus", ASCENDING),
+            ("_id", ASCENDING),
+        ])
+        result_collection.create_index([
+            ("owner_id", ASCENDING),
+            ("_id", ASCENDING),
+        ])
+        processed_collection.create_index([
+            ("owner_id", ASCENDING),
+            ("source_report_id", ASCENDING),
+        ], unique=True)
 
-    total = 0
-    try:
-        for _ in range(10):
-            count = analyze_batch(connect, request_analysis)
-            if count == 0:
-                break
-            total += count
-    finally:
-        print(f"Analyzed {total} comparisons")
-        if os.getenv("COMPARISON_REPORT_TO"):
-            for _ in range(10):
-                if not deliver_report(connect, send_report):
-                    break
+        totals = compare_batch(
+            raw_collection,
+            report_collection,
+            result_collection,
+            processed_collection,
+            owner["_id"],
+            args.batch_size,
+        )
+    print(json.dumps(totals))
 
 
 if __name__ == "__main__":

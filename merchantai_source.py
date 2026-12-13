@@ -1,35 +1,47 @@
-"""Read completed web risk reports and their original snapshots from MongoDB."""
+"""Build per-field comparisons between raw snapshots and completed reports."""
 
+import json
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from hashlib import sha256
-from itertools import batched
+from typing import Any
 
-from comparison_store import encode, utc_now
+from bson.json_util import dumps
+from pymongo.collection import Collection
 
 
-RAW_COLLECTION = "bulk_web_risk_raw_collection"
-REPORT_COLLECTION = "bulk_web_risk_analysis_report"
+RAW_COLLECTION = "raw_analysis_result"
+REPORT_COLLECTION = "analysis_result"
+RESULT_COLLECTION = "comparison_results"
+PROCESSED_COLLECTION = "comparison_processed_reports"
 METADATA = frozenset({
     "_id", "__v", "caseId", "riskId", "clientId", "duplicateCaseId", "tag",
-    "tagId", "tagName",
-    "riskanalytics", "reportStatus", "status", "level1Status", "level2Status",
-    "createdAt", "updatedAt", "reportDeliveryDate", "pdfLink", "pdfLinkPartial",
-    "batchUploadDate", "batchUploadEmail", "uploadedByName", "requestOrigin",
+    "tagId", "tagName", "riskanalytics", "reportStatus", "status",
+    "level1Status", "level2Status", "createdAt", "updatedAt",
+    "reportDeliveryDate", "pdfLink", "pdfLinkPartial", "batchUploadDate",
+    "batchUploadEmail", "uploadedByName", "requestOrigin",
 })
 
 
-def tag_name(document):
-    return document.get("tagName") or document.get("tag") or ""
+def tag_name(document: Mapping[str, Any]) -> str:
+    return str(document.get("tagName") or document.get("tag") or "")
 
 
-def comparison_key(document):
+def comparison_key(document: Mapping[str, Any]) -> tuple[str, str, str]:
     tag = tag_name(document)
     tag_id = document.get("tagId") or (
         "tag:" + sha256(tag.encode("utf-8")).hexdigest() if tag else ""
     )
-    return str(tag_id), document.get("caseId"), document.get("riskId")
+    case_id = document.get("caseId")
+    risk_id = document.get("riskId")
+    return (
+        str(tag_id),
+        str(case_id) if case_id is not None else "",
+        str(risk_id) if risk_id is not None else "",
+    )
 
 
-def field_category(field):
+def field_category(field: str) -> str:
     field = field.lower()
     for category, keywords in (
         ("policy", ("policy", "termsandcondition", "aboutus", "contactus")),
@@ -44,93 +56,111 @@ def field_category(field):
     return "web_risk"
 
 
-def baseline_ids(collection):
+def matching_raw_snapshots(
+    raw_collection: Collection[dict[str, Any]],
+    reports: Sequence[dict[str, Any]],
+) -> dict[tuple[str, str, str], dict[str, Any]]:
+    clauses = []
+    report_keys = set()
+    for report in reports:
+        key = comparison_key(report)
+        if not all(key):
+            continue
+        report_keys.add(key)
+        clause: dict[str, Any] = {
+            "caseId": report["caseId"],
+            "riskId": report["riskId"],
+        }
+        if report.get("tagId"):
+            clause["tagId"] = report["tagId"]
+        else:
+            tag = tag_name(report)
+            clause["$or"] = [{"tag": tag}, {"tagName": tag}]
+        clauses.append(clause)
+
+    if not clauses:
+        return {}
+
     baselines = {}
-    for raw in collection.find({}, {
-        "caseId": 1, "riskId": 1, "tag": 1, "tagId": 1, "tagName": 1, "createdAt": 1,
-    }):
+    for raw in raw_collection.find({"$or": clauses}):
         key = comparison_key(raw)
-        if all(key):
-            created = raw.get("createdAt")
-            rank = (not bool(created), str(created or ""), str(raw["_id"]))
-            if key not in baselines or rank < baselines[key][0]:
-                baselines[key] = (rank, raw["_id"])
+        if key not in report_keys:
+            continue
+        created = raw.get("createdAt")
+        rank = (not bool(created), str(created or ""), str(raw["_id"]))
+        current = baselines.get(key)
+        if current is None or rank < current[0]:
+            baselines[key] = (rank, raw)
     return {key: entry[1] for key, entry in baselines.items()}
 
 
-def persist_differences(connect, database, user_id):
-    from bson.json_util import dumps
+def build_comparison_documents(
+    report: Mapping[str, Any],
+    original: Mapping[str, Any],
+    owner_id: str,
+    compared_at: datetime | None = None,
+    batch_id: str | None = None,
+) -> list[dict[str, Any]]:
+    report_key = comparison_key(report)
+    if not all(report_key):
+        return []
 
-    raw_collection = database[RAW_COLLECTION]
-    baselines = baseline_ids(raw_collection)
-    completed = {"reportStatus": "COMPLETED"}
-    totals = {"matched_reports": 0, "missing_snapshots": 0, "new_differences": 0}
-    with database[REPORT_COLLECTION].find(completed).batch_size(100) as reports:
-        for batch in batched(reports, 100):
-            keys = [comparison_key(report) for report in batch]
-            raw_ids = [baselines[key] for key in keys if key in baselines]
-            originals = {
-                raw["_id"]: raw for raw in raw_collection.find({"_id": {"$in": raw_ids}})
-            }
-            compared_at = utc_now()
-            with connect() as connection:
-                for report, key in zip(batch, keys):
-                    original = originals.get(baselines.get(key))
-                    if original is None:
-                        totals["missing_snapshots"] += 1
-                        continue
-                    totals["matched_reports"] += 1
-                    website = report.get("webUrl") or report.get("website") or (
-                        (report.get("riskanalytics") or {}).get("website")
-                    ) or original.get("webUrl")
-                    for field in sorted((original.keys() | report.keys()) - METADATA):
-                        scraped_present, edited_present = field in original, field in report
-                        before, after = original.get(field), report.get(field)
-                        if (
-                            scraped_present and edited_present
-                            and type(before) is type(after) and before == after
-                        ):
-                            continue
-                        scraped = dumps(before, sort_keys=True, allow_nan=False)
-                        edited = dumps(after, sort_keys=True, allow_nan=False)
-                        if scraped_present and edited_present and scraped == edited:
-                            continue
-                        category = field_category(field)
-                        # Stable across reruns, including unrelated changes to the same report.
-                        fingerprint_parts = [str(report["_id"]), field, scraped, edited]
-                        if not (scraped_present and edited_present):
-                            fingerprint_parts.extend([scraped_present, edited_present])
-                        fingerprint = encode(fingerprint_parts)
-                        edit_id = "mongo:" + sha256(fingerprint.encode("utf-8")).hexdigest()
-                        inserted = connection.execute("""
-                            INSERT INTO operations_edits (
-                                user_id, edit_id, record_id, field_name, category, edited_value
-                            ) VALUES (?, ?, ?, ?, ?, ?)
-                            ON CONFLICT (user_id, edit_id) DO NOTHING
-                        """, (user_id, edit_id, report["caseId"], field, category, edited))
-                        if inserted.rowcount:
-                            connection.execute("""
-                                INSERT INTO comparison_results (
-                                    edit_row_id, user_id, record_id, field_name, category,
-                                    scraped_value, edited_value, comparison_status,
-                                    compared_at, analysis_status
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'changed', ?, 'pending')
-                            """, (
-                                inserted.lastrowid, user_id, report["caseId"], field, category,
-                                scraped, edited, compared_at,
-                            ))
-                            totals["new_differences"] += 1
-                        connection.execute("""
-                            INSERT INTO merchantai_edit_context
-                            SELECT id, ?, ?, ?, ?, ?, ?
-                            FROM operations_edits WHERE user_id = ? AND edit_id = ?
-                            ON CONFLICT (edit_row_id) DO UPDATE SET
-                                tag_id = excluded.tag_id, tag_name = excluded.tag_name,
-                                risk_id = excluded.risk_id, website = excluded.website
-                            WHERE (tag_id, tag_name, risk_id, website) IS NOT
-                                  (excluded.tag_id, excluded.tag_name, excluded.risk_id, excluded.website)
-                        """, (
-                            key[0], tag_name(report), key[2], website,
-                            scraped_present, edited_present, user_id, edit_id,
-                        ))
-    return totals
+    risk_analytics = report.get("riskanalytics")
+    nested_website = (
+        risk_analytics.get("website") if isinstance(risk_analytics, Mapping) else None
+    )
+    website = (
+        report.get("webUrl")
+        or report.get("website")
+        or nested_website
+        or original.get("webUrl")
+    )
+    serialized_id = str(report["_id"])
+    case_id = report_key[1]
+    risk_id = report_key[2]
+    tag = tag_name(report)
+    compared_at = compared_at or datetime.now(timezone.utc)
+    comparisons = []
+
+    for field in sorted((set(original) | set(report)) - METADATA):
+        scraped_present = field in original
+        edited_present = field in report
+        scraped_json = dumps(
+            original.get(field), sort_keys=True, allow_nan=False
+        )
+        edited_json = dumps(
+            report.get(field), sort_keys=True, allow_nan=False
+        )
+        is_different = (
+            not scraped_present
+            or not edited_present
+            or scraped_json != edited_json
+        )
+
+        result_id = sha256(
+            f"{owner_id}\0{serialized_id}\0{field}".encode("utf-8")
+        ).hexdigest()
+        comparisons.append({
+            "_id": result_id,
+            "owner_id": owner_id,
+            "batch_id": batch_id,
+            "source_report_id": serialized_id,
+            "source_raw_id": str(original["_id"]),
+            "record_id": case_id,
+            "case_id": case_id,
+            "risk_id": risk_id,
+            "tag_id": report_key[0],
+            "tag_name": tag,
+            "website": website if isinstance(website, str) else None,
+            "field_name": field,
+            "category": field_category(field),
+            "scraped_value": json.loads(scraped_json),
+            "edited_value": json.loads(edited_json),
+            "difference": "Yes" if is_different else "No",
+            "is_different": is_different,
+            "comparison_status": "changed" if is_different else "unchanged",
+            "compared_at": compared_at,
+            "scraped_present": scraped_present,
+            "edited_present": edited_present,
+        })
+    return comparisons
