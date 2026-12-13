@@ -6,10 +6,11 @@ The original operations screen listed every subscribed schema field and waited
 on a nightly cron. This service scores only the designed report categories,
 compares first API vs final, and serves issues plus insights on demand.
 
-The agentic crew scrapes a merchant site, writes the first report, shares it
-with OPS, compares that report with the OPS final at midnight, and turns the
-gap into scraper or feature proposals. A person must approve scraper changes
-and feature development before the crew builds or deploys anything.
+The Agentic AI crew scrapes a merchant website. A person reviews the report
+and shares it with the client. An on-demand comparison checks scraped fields against the
+final and marks changed or unchanged values. No cron runs that job. AI writes the analysis and
+suggestions. A person must approve those suggestions. Approved work is coded
+automatically and pushed to GitHub. Production deploy still requires approval.
 
 ## Run locally
 
@@ -29,6 +30,10 @@ Demo login:
 - Password: `Accuracy@2026`
 
 Interactive docs: `http://127.0.0.1:8000/docs`
+
+Cloud Run can serve the API and the built dashboard from one service. Set
+`DATA_DIR` to a writable folder, `STATIC_DIR` to the built frontend, and
+`MONGO_URI` only as a runtime secret.
 
 ## Analysis endpoints
 

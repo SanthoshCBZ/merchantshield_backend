@@ -10,7 +10,8 @@ from typing import Iterator
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 from pwdlib import PasswordHash
@@ -69,8 +70,23 @@ def load_local_env() -> None:
 
 
 load_local_env()
-DEFAULT_DATABASE_PATH = BACKEND_DIR / "users.db"
-DEFAULT_ACCURACY_PATH = BACKEND_DIR / "accuracy.db"
+DATA_DIR = Path(os.getenv("DATA_DIR") or BACKEND_DIR)
+STATIC_DIR = Path(os.getenv("STATIC_DIR") or (BACKEND_DIR / "static"))
+DEFAULT_DATABASE_PATH = DATA_DIR / "users.db"
+DEFAULT_ACCURACY_PATH = DATA_DIR / "accuracy.db"
+
+
+def cors_origins() -> list[str]:
+    extra = [item.strip() for item in (os.getenv("FRONTEND_ORIGINS") or "").split(",") if item.strip()]
+    return [
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "http://127.0.0.1:5174",
+        "http://localhost:5174",
+        *extra,
+    ]
+
+
 TOKEN_LIFETIME = timedelta(minutes=60)
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 password_hasher = PasswordHash.recommended()
@@ -208,14 +224,31 @@ def create_app(
         yield
 
     app = FastAPI(title="WRM Accuracy Analysis API", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def serve_spa(request, call_next):
+        accept = request.headers.get("accept", "")
+        path = request.url.path
+        if (
+            request.method == "GET"
+            and "text/html" in accept
+            and STATIC_DIR.exists()
+            and (STATIC_DIR / "index.html").exists()
+            and path not in {"/docs", "/redoc", "/openapi.json"}
+            and not path.startswith("/docs")
+        ):
+            candidate = STATIC_DIR / path.lstrip("/")
+            if path != "/" and candidate.is_file():
+                return FileResponse(candidate)
+            if Path(path).suffix:
+                return await call_next(request)
+            return FileResponse(STATIC_DIR / "index.html")
+        return await call_next(request)
+
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
-            "http://127.0.0.1:5174",
-            "http://localhost:5174",
-        ],
+        allow_origins=cors_origins(),
+        allow_origin_regex=r"https://.*\.(run\.app|vercel\.app)",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -634,6 +667,23 @@ def create_app(
             media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
+
+    assets_dir = STATIC_DIR / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def spa_fallback(full_path: str):
+        if STATIC_DIR.exists():
+            candidate = STATIC_DIR / full_path
+            if full_path and candidate.is_file():
+                return FileResponse(candidate)
+            if Path(full_path).suffix:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+            index = STATIC_DIR / "index.html"
+            if index.exists():
+                return FileResponse(index)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
 
     return app
 
