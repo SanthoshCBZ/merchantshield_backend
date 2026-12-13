@@ -238,11 +238,12 @@ def create_app(
             and not path.startswith("/docs")
         ):
             candidate = STATIC_DIR / path.lstrip("/")
+            spa_headers = {"Cache-Control": "no-store", "Vary": "Accept"}
             if path != "/" and candidate.is_file():
                 return FileResponse(candidate)
             if Path(path).suffix:
                 return await call_next(request)
-            return FileResponse(STATIC_DIR / "index.html")
+            return FileResponse(STATIC_DIR / "index.html", headers=spa_headers)
         return await call_next(request)
 
     app.add_middleware(
@@ -682,7 +683,7 @@ def create_app(
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
             index = STATIC_DIR / "index.html"
             if index.exists():
-                return FileResponse(index)
+                return FileResponse(index, headers={"Cache-Control": "no-store", "Vary": "Accept"})
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
 
     return app
