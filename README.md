@@ -1,11 +1,10 @@
-# MerchantShield Authentication and Comparison API
+# MerchantShield and Acuris AI API
 
-FastAPI signup/login backed by MongoDB, with a scheduled job that compares raw
-snapshots against completed analysis reports.
+FastAPI backend combining MongoDB-backed signup/login and report comparisons with the WRM category-field accuracy dashboard and agentic crew workflows. The dashboard scores designed report categories, compares first API vs final, and serves issues and insights on demand. The crew scrapes a merchant site, shares reports with OPS, and turns reviewed gaps into scraper or feature proposals; human approval is required before changes are developed or deployed.
 
 ## Configuration
 
-Set these values in `.env`:
+Set the relevant values in `.env`:
 
 ```env
 JWT_SECRET_KEY=<private signing secret>
@@ -13,87 +12,78 @@ MERCHANTAI_MONGO_URI=mongodb://localhost:27017/
 MERCHANTAI_SOURCE_DATABASE=chargebackzero
 MERCHANTAI_OWNER_EMAIL=<email registered in user.signup>
 MERCHANTAI_COMPARE_BATCH_SIZE=100
+MONGO_URI=<Atlas URI for the showcase, if used>
+MONGO_DB=acuris_ai
 ```
 
-The API stores accounts in `user.signup` and successful login events in
-`user.login`. It stores comparison rows in the separate
-`user.comparison_results` collection. The comparison job reads source records
-from `raw_analysis_result` and completed reports from `analysis_result` in
-`MERCHANTAI_SOURCE_DATABASE`, then stores one result for every comparable field,
-including unchanged fields (`difference: "No"`). Its resumable progress is
-stored in `user.comparison_processed_reports`. The API creates these output
-collections and indexes at startup; result documents are added when a batch is
-triggered.
+Authentication accounts and login events are stored in `user.signup` and `user.login`. Comparison results and resumable progress are stored in `user.comparison_results` and `user.comparison_processed_reports`. The API reads raw records from `raw_analysis_result` and completed reports from `analysis_result` in `MERCHANTAI_SOURCE_DATABASE`. The accuracy dashboard uses a local SQLite store. The showcase uses a dedicated demo Mongo database and leaves existing cluster databases unchanged.
 
-## Run the API (Windows PowerShell)
-
-From the project root, with MongoDB running:
+## Run locally (Windows PowerShell)
 
 ```powershell
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+copy .env.example .env
 .\.venv\Scripts\python.exe -m uvicorn main:app --reload --env-file .env --host 127.0.0.1 --port 8000
 ```
 
-Use port `8001` if `8000` is already occupied. The API docs are at
-`http://127.0.0.1:8000/docs`.
+Interactive docs: `http://127.0.0.1:8000/docs`.
 
 ## Authentication routes
 
-All request bodies use **Body → raw → JSON**.
+All protected routes require `Authorization: Bearer <token>`. Signup and login return an access token; passwords are stored as hashes.
 
-### Signup
+## Analysis endpoints
 
-`POST /auth/register`
+All analysis routes require `Authorization: Bearer <token>`.
 
-```json
-{
-  "email": "alex@example.com",
-  "password": "StrongPass123",
-  "full_name": "Alex Smith"
-}
-```
+- `GET /analysis/overview` — accuracy, issues, pending cases
+- `GET /analysis/categories` — designed category scores
+- `GET /analysis/fields` — field accuracy, optionally `issuesOnly=1`
+- `GET /analysis/insights` — narrative findings and next actions
+- `GET /analysis/fields/{reportKey}` — one designed field
+- `GET /analysis/fields/{reportKey}/rows` — first API vs final rows
+- `POST /analysis/score` — score completed cases now, no cron
+- `GET /analysis/export` — CSV of the current issue set
 
 Returns `201 Created` with an access token. Passwords are stored as hashes.
 
-### Login
+## Crew endpoints
+
+All crew routes need `Authorization: Bearer <token>`.
 
 `POST /auth/login`
 
-```json
-{
-  "email": "alex@example.com",
-  "password": "StrongPass123"
-}
-```
+- `GET /crew` — loop, scraper version, OPS queue, insights and feature requests
+- `POST /crew/runs` — scrape, write the report and share it with OPS
+- `POST /crew/runs/{id}/review` — OPS saves the final report
+- `POST /crew/midnight` — compare first report vs OPS final and write insights
+- `POST /crew/improvements/{id}/decide` — approve or reject a scraper rule
+- `POST /crew/features` — propose a feature; development stays blocked
+- `POST /crew/features/{id}/decide` — approve or reject feature development
+- `POST /crew/features/{id}/develop` — develop only after human approval
+- `POST /crew/deploy` — deploy approved rules and developed features
 
-Returns `200 OK` with a fresh access token. Invalid credentials return `401`.
+## Mongo showcase
+
+Set `MONGO_URI` and optional `MONGO_DB` (default `acuris_ai`). The API seeds a dedicated demo database with clients, cases, comparisons, crew runs and walkthrough stories. Existing cluster databases are left unchanged.
+
+- `GET /showcase` — Mongo stories, case list and collection counts
+- `POST /showcase/seed` — refresh the demo database from the current local store
 
 ## Compare API
 
-`GET /scraping/comparisons` is the single comparison endpoint and requires the
-Bearer token from signup or login. A request without `batch_id` processes the
-next batch of reports, then returns stored field results. Each item includes
-`scraped_value` from `raw_analysis_result`, `edited_value` from
-`analysis_result`, and `difference: "Yes"` or `"No"`. Workflow metadata is
-excluded. Identical values return `"No"`; changed values or fields present on
-only one side return `"Yes"`.
+`GET /scraping/comparisons` is the single comparison endpoint and requires the Bearer token from signup or login. A request without `batch_id` processes the next batch of reports, then returns stored field results. Each item includes `scraped_value` from `raw_analysis_result`, `edited_value` from `analysis_result`, and `difference: "Yes"` or `"No"`. Workflow metadata is excluded. Identical values return `"No"`; changed values or fields present on only one side return `"Yes"`.
 
-The default batch size is 100 reports per API trigger. Set `batch_size` from
-1 to 500 to change it. The API returns up to 100 field-result rows per page by
-default; `limit` can be set from 1 to 200. For example:
+The default batch size is 100 reports per API trigger. Set `batch_size` from 1 to 500 to change it. The API returns up to 100 field-result rows per page by default; `limit` can be set from 1 to 200. For example:
 
 ```text
 GET http://127.0.0.1:8000/scraping/comparisons
 ```
 
-Set Authorization to Bearer Token in Postman. The request returns one page of
-up to 100 results by default. While paging, pass the
-returned `batch_id` and `next_after_id` as `batch_id` and `after_id`. Page
-requests with those values only read stored results and do not start another
-batch. After finishing the pages, make a new request without `batch_id` to
-compare the next batch.
+Set Authorization to Bearer Token in Postman. The request returns one page of up to 100 results by default. While paging, pass the returned `batch_id` and `next_after_id` as `batch_id` and `after_id`. Page requests with those values only read stored results and do not start another batch. After finishing the pages, make a new request without `batch_id` to compare the next batch.
 
-Optional filters include `case_id`, `tag_id`, `tag_name`, `risk_id`, `website`,
-`field_name`, and `category`.
+Optional filters include `case_id`, `tag_id`, `tag_name`, `risk_id`, `website`, `field_name`, and `category`.
 
 Example result item:
 
@@ -107,18 +97,15 @@ Example result item:
 }
 ```
 
-For equal values, `difference` is `"No"` and `is_different` is `false`.
-To return only one kind, use
-`GET /scraping/comparisons?difference=Yes` or `?difference=No`.
+For equal values, `difference` is `"No"` and `is_different` is `false`. To return only one kind, use `GET /scraping/comparisons?difference=Yes` or `?difference=No`.
 
-The first-page GET processes one batch before returning results. The scheduled
-job can also process the next batch independently.
+The first-page GET processes one batch before returning results. The scheduled job can also process the next batch independently.
 
 ## Run one comparison batch
 
-The job processes up to 100 completed reports by default, then exits. It skips
-reports already processed unless their `updatedAt` value changes. Each scheduled
-run therefore advances up to 100 reports. Run one batch manually from the repository root:
+The job processes up to 100 completed reports by default, then exits. It skips reports already processed unless their `updatedAt` value changes. Each scheduled run therefore advances up to 100 reports. Run one batch manually from the repository root:
+
+```powershell
 
 ```powershell
 .\.venv\Scripts\dotenv.exe run -- .\.venv\Scripts\python.exe -m comparison_jobs --batch-size 100

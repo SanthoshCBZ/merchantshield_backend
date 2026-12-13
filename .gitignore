@@ -6,4 +6,5 @@ __pycache__/
 /users.db-journal
 /users.db-shm
 /users.db-wal
+*.db
 .env
