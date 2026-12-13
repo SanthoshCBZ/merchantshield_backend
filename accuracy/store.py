@@ -58,6 +58,88 @@ CREATE TABLE IF NOT EXISTS score_runs (
 CREATE INDEX IF NOT EXISTS idx_comparisons_client_key ON comparisons(client_id, report_key);
 CREATE INDEX IF NOT EXISTS idx_comparisons_category ON comparisons(client_id, category);
 CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(client_id, status, scored_at);
+CREATE TABLE IF NOT EXISTS scraper_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    version INTEGER NOT NULL UNIQUE,
+    status TEXT NOT NULL,
+    rules TEXT NOT NULL,
+    notes TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    deployed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS crew_runs (
+    id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    case_id TEXT NOT NULL,
+    web_url TEXT NOT NULL,
+    host TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    status TEXT NOT NULL,
+    scraper_version INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    scraped_at TEXT,
+    reported_at TEXT,
+    shared_at TEXT,
+    ops_reviewed_at TEXT,
+    compared_at TEXT,
+    closed_at TEXT,
+    scrape_payload TEXT,
+    first_report TEXT,
+    ops_report TEXT,
+    comparison TEXT,
+    share_packet TEXT,
+    ops_note TEXT
+);
+CREATE TABLE IF NOT EXISTS crew_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS midnight_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    cases_compared INTEGER NOT NULL DEFAULT 0,
+    insights_created INTEGER NOT NULL DEFAULT 0,
+    notes TEXT
+);
+CREATE TABLE IF NOT EXISTS improvements (
+    id TEXT PRIMARY KEY,
+    run_id TEXT,
+    field_key TEXT NOT NULL,
+    rule_key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    evidence TEXT NOT NULL,
+    status TEXT NOT NULL,
+    decided_by TEXT,
+    decided_at TEXT,
+    decision_note TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feature_requests (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    source TEXT NOT NULL,
+    spec TEXT NOT NULL,
+    status TEXT NOT NULL,
+    proposed_by TEXT NOT NULL,
+    decided_by TEXT,
+    decided_at TEXT,
+    decision_note TEXT,
+    developed_at TEXT,
+    deployed_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_crew_runs_status ON crew_runs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_crew_events_run ON crew_events(run_id, id);
+CREATE INDEX IF NOT EXISTS idx_improvements_status ON improvements(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_feature_requests_status ON feature_requests(status, created_at);
 """
 
 
@@ -86,6 +168,12 @@ def reset_store(database_path: Path) -> None:
             DELETE FROM cases;
             DELETE FROM clients;
             DELETE FROM score_runs;
+            DELETE FROM crew_events;
+            DELETE FROM crew_runs;
+            DELETE FROM improvements;
+            DELETE FROM feature_requests;
+            DELETE FROM midnight_runs;
+            DELETE FROM scraper_versions;
             """
         )
 
