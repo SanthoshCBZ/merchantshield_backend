@@ -4,6 +4,12 @@ FastAPI backend combining MongoDB-backed signup/login and report comparisons wit
 
 ## Configuration
 
+The Agentic AI crew scrapes a merchant website. A person reviews the report
+and shares it with the client. An on-demand comparison checks scraped fields against the
+final and marks changed or unchanged values. No cron runs that job. AI writes the analysis and
+suggestions. A person must approve those suggestions. Approved work is coded
+automatically and pushed to GitHub. Production deploy still requires approval.
+
 Set the relevant values in `.env`:
 
 ```env
@@ -32,6 +38,10 @@ Interactive docs: `http://127.0.0.1:8000/docs`.
 ## Authentication routes
 
 All protected routes require `Authorization: Bearer <token>`. Signup and login return an access token; passwords are stored as hashes.
+
+Cloud Run can serve the API and the built dashboard from one service. Set
+`DATA_DIR` to a writable folder, `STATIC_DIR` to the built frontend, and
+`MONGO_URI` only as a runtime secret.
 
 ## Analysis endpoints
 

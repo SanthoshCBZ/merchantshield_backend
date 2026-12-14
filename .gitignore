@@ -8,3 +8,4 @@ __pycache__/
 /users.db-wal
 *.db
 .env
+static/
